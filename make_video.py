@@ -6,15 +6,16 @@ J-MUSIC TOP10 動画生成(音楽カウントダウン番組風)
 outputs/日付/ranking.json から、オリジナルキャラクター3人が進行するカウントダウン動画を作ります。
   - reel.mp4 : 1080x1920(9:16)TikTok / Instagramリール / YouTubeショート用
   - feed.mp4 : 1080x1350(4:5)Instagram・Xのフィード用
+  - youtube.mp4 : 1920x1080(16:9)YouTube本編用 + thumbnail.jpg(1280x720)
 
-構成(10曲の場合 約55秒):
+構成(10曲の場合 約56秒):
   オープニング → 10位〜4位(テンポよく)→「いよいよTOP3!」→ 3位 → 2位
   → ドラムロール「第1位は…」→ 1位(紙吹雪)→ エンディング
 
 キャラクター(すべてオリジナル):
-  マイクン … マイク型。元気な司会役
-  レコ     … レコード型。データに詳しい解説役
-  オンプ   … 音符型。リアクションで盛り上げる役
+  マイクン … マイク型。熱血司会(とがった前髪・金の蝶ネクタイ)。口癖「〜だぜ!」
+  ニャコ   … レコード×猫。クールなデータ解説役(猫耳・ひげ・しっぽ・丸メガネ)。口癖「〜にゃ」
+  オンプ   … 音符型。天然ハイテンションのリアクション担当(リボン・キラキラ目)。口癖「〜っ!」
 
 権利面の配慮:
   - MVの映像・楽曲音源・ジャケット画像は一切使いません
@@ -44,11 +45,11 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 FPS = 30
-SIZES = {"reel": (1080, 1920), "feed": (1080, 1350)}
+SIZES = {"reel": (1080, 1920), "feed": (1080, 1350), "youtube": (1920, 1080)}
 SHOW_TITLE = ("J-MUSIC", "COUNTDOWN")
 
 # 尺(秒)
-T_OPEN, T_QUICK, T_TOP3, T_PODIUM, T_DRUM, T_FIRST, T_END = 5.5, 2.4, 2.2, 7.5, 2.6, 9.0, 4.0
+T_OPEN, T_QUICK, T_TOP3, T_PODIUM, T_DRUM, T_FIRST, T_END = 5.5, 2.4, 2.2, 7.5, 2.6, 9.0, 5.0
 WIPE = 0.18          # 画面切り替えワイプの片側の長さ
 TYPE_CPS = 20        # 吹き出しの文字送り(文字/秒)
 
@@ -59,13 +60,18 @@ COL = {
 }
 
 CHARS = [  # 並び順 = 画面の左から
+    # マイクン: 熱血司会。とがった前髪・金の蝶ネクタイ・太眉。口癖「〜だぜ!」
     {"id": "mic", "name": "マイクン", "color": (255, 84, 160), "x": 0.20},
-    {"id": "reco", "name": "レコ", "color": (50, 190, 255), "x": 0.50},
+    # ニャコ: レコード×猫。クールなデータ解説役。猫耳・ひげ・しっぽ・丸メガネ。口癖「〜にゃ」
+    {"id": "reco", "name": "ニャコ", "color": (50, 190, 255), "x": 0.50},
+    # オンプ: 天然ハイテンションのアイドル。リボン・キラキラ目。口癖「〜っ!」
     {"id": "onpu", "name": "オンプ", "color": (255, 196, 40), "x": 0.80},
 ]
 MIC, RECO, ONPU = 0, 1, 2
 
 # 画面の割り付け(高さに対する比率)。reel は下部がSNSのUIに隠れるため余白を多めに
+#   x0/cw: 順位・曲名カードを置く列(横幅に対する比率) / bx0/bcw: 吹き出しの列 / cx: キャラの横位置
+#   zone: ロゴや「TOP3」など大きな文字の縦の中心(省略時は吹き出しより上の中央)
 LAYOUTS = {
     "reel": {"header": 0.030, "num_bottom": 0.262, "card_top": 0.250, "card_max": 0.165,
              "bubble_top": 0.435, "bubble_max": 0.140, "feet": 0.800, "char": 0.27,
@@ -73,7 +79,20 @@ LAYOUTS = {
     "feed": {"header": 0.025, "num_bottom": 0.240, "card_top": 0.225, "card_max": 0.170,
              "bubble_top": 0.420, "bubble_max": 0.165, "feet": 0.945, "char": 0.255,
              "ts": 0.84, "num": 215},
+    # YouTube本編(16:9): 左に順位とカード、右に吹き出しとキャラクター
+    "youtube": {"header": 0.030, "num_bottom": 0.400, "card_top": 0.385, "card_max": 0.420,
+                "bubble_top": 0.290, "bubble_max": 0.300, "feet": 0.935, "char": 0.132,
+                "ts": 1.0, "bts": 1.35, "num": 230,
+                "x0": 0.015, "cw": 0.565, "bx0": 0.585, "bcw": 0.405, "cx": [0.652, 0.788, 0.924],
+                "zone": 0.54, "cut_h": 0.24, "cut_bottom": 0.96, "credit_bottom": 0.96},
 }
+for _L in LAYOUTS.values():
+    _L.setdefault("x0", 0.0)
+    _L.setdefault("cw", 1.0)
+    _L.setdefault("bx0", 0.0)
+    _L.setdefault("bcw", 1.0)
+    _L.setdefault("cx", [c["x"] for c in CHARS])
+    _L.setdefault("bts", _L["ts"])
 
 FONT_CANDIDATES = [
     os.environ.get("FONT_PATH", ""),
@@ -354,12 +373,27 @@ def _face_dere(d, cx, cy, e, mouth_open, ow):
     _heart(d, cx + 1.15 * e, cy - 1.55 * e, 0.22 * e, (255, 140, 180), o, max(ow // 2, 2))
 
 
-def _face(d, cx, cy, e, blink, mouth_open, ow, face="normal"):
+def _star(d, cx, cy, r, fill, points=4, inner=0.38):
+    pts = []
+    for k in range(points * 2):
+        a = math.pi * k / points - math.pi / 2
+        rr = r if k % 2 == 0 else r * inner
+        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+    d.polygon(pts, fill=fill)
+
+
+def _face(d, cx, cy, e, blink, mouth_open, ow, face="normal", style="default"):
     if face == "gekiga":
         return _face_gekiga(d, cx, cy, e, mouth_open, ow)
     if face == "dere":
         return _face_dere(d, cx, cy, e, mouth_open, ow)
     o = COL["out"]
+    lw = max(int(e * 0.09), 2)
+    if style == "mic":  # 熱血の太眉(少しつり上げる)
+        for sx in (-1, 1):
+            ex = cx + sx * e
+            d.polygon([(ex - sx * 0.45 * e, cy - 0.78 * e), (ex + sx * 0.50 * e, cy - 1.02 * e),
+                       (ex + sx * 0.50 * e, cy - 0.84 * e), (ex - sx * 0.45 * e, cy - 0.62 * e)], fill=o)
     rx, ry = 0.42 * e, 0.55 * e
     for sx in (-1, 1):
         ex = cx + sx * e
@@ -368,17 +402,45 @@ def _face(d, cx, cy, e, blink, mouth_open, ow, face="normal"):
         else:
             d.ellipse((ex - rx, cy - ry, ex + rx, cy + ry), fill=(255, 255, 255), outline=o, width=ow)
             pr = 0.30 * e
-            d.ellipse((ex - pr, cy - pr + 0.12 * e, ex + pr, cy + pr + 0.12 * e), fill=o)
+            if style == "cat":  # 猫の縦長の瞳
+                d.ellipse((ex - pr * 0.55, cy - pr * 1.25 + 0.12 * e, ex + pr * 0.55, cy + pr * 1.25 + 0.12 * e),
+                          fill=o)
+            else:
+                d.ellipse((ex - pr, cy - pr + 0.12 * e, ex + pr, cy + pr + 0.12 * e), fill=o)
             hr = 0.11 * e
-            d.ellipse((ex - 0.12 * e - hr, cy - 0.08 * e - hr, ex - 0.12 * e + hr, cy - 0.08 * e + hr),
-                      fill=(255, 255, 255))
+            if style == "onpu":  # キラキラ目(星のハイライト)
+                _star(d, ex - 0.10 * e, cy - 0.06 * e, 0.24 * e, (255, 255, 255))
+                d.ellipse((ex + 0.10 * e - hr * 0.6, cy + 0.20 * e - hr * 0.6,
+                           ex + 0.10 * e + hr * 0.6, cy + 0.20 * e + hr * 0.6), fill=(255, 255, 255))
+            else:
+                d.ellipse((ex - 0.12 * e - hr, cy - 0.08 * e - hr, ex - 0.12 * e + hr, cy - 0.08 * e + hr),
+                          fill=(255, 255, 255))
         d.ellipse((ex + sx * 0.45 * e - 0.30 * e, cy + 0.62 * e - 0.17 * e,
                    ex + sx * 0.45 * e + 0.30 * e, cy + 0.62 * e + 0.17 * e), fill=(255, 140, 170))
     my = cy + 0.95 * e
+    if style == "cat":  # 猫の鼻と「ω」の口
+        nz = 0.14 * e
+        d.polygon([(cx - nz, my - 0.32 * e), (cx + nz, my - 0.32 * e), (cx, my - 0.18 * e)], fill=(255, 120, 160))
+        if mouth_open:
+            d.chord((cx - 0.40 * e, my - 0.22 * e, cx + 0.40 * e, my + 0.50 * e), 0, 180, fill=(110, 20, 50),
+                    outline=o, width=lw)
+            d.chord((cx - 0.22 * e, my + 0.12 * e, cx + 0.22 * e, my + 0.46 * e), 0, 180, fill=(255, 110, 140))
+        else:
+            d.arc((cx - 0.40 * e, my - 0.30 * e, cx, my + 0.12 * e), 0, 180, fill=o, width=lw)
+            d.arc((cx, my - 0.30 * e, cx + 0.40 * e, my + 0.12 * e), 0, 180, fill=o, width=lw)
+        # 丸メガネ(クールな解説役)
+        for sx in (-1, 1):
+            gx, gr = cx + sx * e, 0.66 * e
+            d.ellipse((gx - gr, cy - gr * 0.92, gx + gr, cy + gr * 0.92), outline=o, width=lw)
+        d.arc((cx - 0.36 * e, cy - 0.30 * e, cx + 0.36 * e, cy + 0.10 * e), 200, 340, fill=o, width=lw)
+        return
     if mouth_open:
         d.ellipse((cx - 0.42 * e, my - 0.25 * e, cx + 0.42 * e, my + 0.45 * e), fill=(110, 20, 50),
                   outline=o, width=ow)
         d.chord((cx - 0.30 * e, my + 0.05 * e, cx + 0.30 * e, my + 0.42 * e), 0, 180, fill=(255, 110, 140))
+    elif style == "mic":  # 自信たっぷりのニカッと笑い
+        d.chord((cx - 0.48 * e, my - 0.30 * e, cx + 0.48 * e, my + 0.36 * e), 0, 180, fill=(255, 255, 255),
+                outline=o, width=lw)
     else:
         d.arc((cx - 0.42 * e, my - 0.35 * e, cx + 0.42 * e, my + 0.25 * e), 20, 160, fill=o, width=ow)
 
@@ -423,6 +485,14 @@ def draw_character(cid: str, S: int, mouth: bool, blink: bool, arms: str, face: 
         d.rounded_rectangle((W * 0.29, H * 0.53, W * 0.71, H * 0.61), radius=int(W * 0.03), fill=dpink,
                             outline=o, width=ow)
         cx, cy, r = W * 0.5, H * 0.31, W * 0.29
+        # とがった前髪(頭の後ろから3本、炎のように跳ね上がる)
+        hair = (255, 70, 120)
+        for k, (ang, ln) in enumerate(((-30, 0.10), (-4, 0.15), (22, 0.09))):
+            a = math.radians(ang - 90)
+            bx, by = cx + r * 0.55 * math.cos(a), cy + r * 0.55 * math.sin(a)
+            tx, ty = cx + (r + W * ln) * math.cos(a + 0.35), cy + (r + W * ln) * math.sin(a + 0.35)
+            nx_, ny_ = math.cos(a + math.pi / 2) * r * 0.32, math.sin(a + math.pi / 2) * r * 0.32
+            d.polygon([(bx - nx_, by - ny_), (tx, ty), (bx + nx_, by + ny_)], fill=hair, outline=o, width=ow)
         head = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         hd = ImageDraw.Draw(head)
         hd.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(214, 220, 232))
@@ -440,11 +510,41 @@ def draw_character(cid: str, S: int, mouth: bool, blink: bool, arms: str, face: 
               width=int(ow * 1.5))
         # 顔の下地(読みやすくするための明るい楕円)
         d.ellipse((cx - r * 0.72, cy - r * 0.42, cx + r * 0.72, cy + r * 0.72), fill=(236, 240, 248))
-        _face(d, cx, cy, W * 0.10, blink, mouth, ow, face)
+        _face(d, cx, cy, W * 0.10, blink, mouth, ow, face, "mic")
+        # 金の蝶ネクタイ
+        bx, by, bw_, bh_ = W * 0.5, H * 0.585, W * 0.13, W * 0.07
+        gold = (255, 205, 60)
+        d.polygon([(bx, by), (bx - bw_, by - bh_), (bx - bw_, by + bh_)], fill=gold, outline=o, width=ow)
+        d.polygon([(bx, by), (bx + bw_, by - bh_), (bx + bw_, by + bh_)], fill=gold, outline=o, width=ow)
+        d.ellipse((bx - bh_ * 0.55, by - bh_ * 0.55, bx + bh_ * 0.55, by + bh_ * 0.55), fill=(240, 160, 20),
+                  outline=o, width=ow)
 
     elif cid == "reco":
         cx, cy, r = W * 0.5, H * 0.42, W * 0.31
         sh = [(cx - r * 0.92, cy + r * 0.25), (cx + r * 0.92, cy + r * 0.25)]
+        # 猫のしっぽ(体の後ろ、右下からくるんと上へ。先だけ水色)
+        tail = []
+        for k in range(0, 25):  # S字に揺れて、先がくるんと内側に巻く
+            t = k / 24
+            tx = cx + r * (0.55 + 0.80 * math.sin(t * math.pi * 0.85)) + r * 0.10 * math.sin(t * math.pi * 3)
+            ty = cy + r * (0.80 - 1.25 * t)
+            if t > 0.8:
+                q = (t - 0.8) / 0.2
+                tx -= r * 0.30 * q * q
+                ty += r * 0.10 * q * q
+            tail.append((tx, ty))
+        d.line(tail, fill=o, width=int(W * 0.060), joint="curve")
+        d.line(tail, fill=(58, 56, 74), width=int(W * 0.038), joint="curve")
+        d.line(tail[-5:], fill=(130, 220, 255), width=int(W * 0.038), joint="curve")
+        # 猫耳(レコードのふちから生える)
+        for sx in (-1, 1):
+            a = math.radians(-90 + sx * 38)
+            bx, by = cx + r * 0.80 * math.cos(a), cy + r * 0.80 * math.sin(a)
+            tip = (cx + r * 1.42 * math.cos(a + sx * 0.10), cy + r * 1.42 * math.sin(a + sx * 0.10))
+            px, py = math.cos(a + math.pi / 2) * r * 0.42, math.sin(a + math.pi / 2) * r * 0.42
+            d.polygon([(bx - px, by - py), tip, (bx + px, by + py)], fill=(30, 28, 40), outline=o, width=ow)
+            tip2 = (cx + r * 1.24 * math.cos(a + sx * 0.10), cy + r * 1.24 * math.sin(a + sx * 0.10))
+            d.polygon([(bx - px * 0.55, by - py * 0.55), tip2, (bx + px * 0.55, by + py * 0.55)], fill=(255, 140, 180))
         hands = [(W * 0.09, H * 0.17), (W * 0.91, H * 0.17)] if up else [(W * 0.08, H * 0.66), (W * 0.92, H * 0.66)]
         _arms(d, sh, hands, ow, hr, (130, 220, 255))
         for sx in (-1, 1):
@@ -462,7 +562,13 @@ def draw_character(cid: str, S: int, mouth: bool, blink: bool, arms: str, face: 
         lr = r * 0.56
         d.ellipse((cx - lr, cy - lr, cx + lr, cy + lr), fill=(50, 190, 255), outline=o, width=ow)
         d.ellipse((cx - W * 0.012, cy - lr * 0.72 - W * 0.012, cx + W * 0.012, cy - lr * 0.72 + W * 0.012), fill=o)
-        _face(d, cx, cy - lr * 0.12, W * 0.072, blink, mouth, ow, face)
+        # ひげ(ラベルからレコード盤へ伸びる)
+        fy = cy - lr * 0.12 + W * 0.072 * 0.55
+        for sx in (-1, 1):
+            for k in (-1, 0, 1):
+                d.line([(cx + sx * lr * 0.70, fy + k * W * 0.022), (cx + sx * r * 0.98, fy + k * W * 0.040)],
+                       fill=(235, 240, 255), width=max(ow // 2, 2))
+        _face(d, cx, cy - lr * 0.12, W * 0.072, blink, mouth, ow, face, "cat")
 
     else:  # onpu
         yel, dyel = (255, 200, 40), (225, 150, 20)
@@ -481,10 +587,23 @@ def draw_character(cid: str, S: int, mouth: bool, blink: bool, arms: str, face: 
             t = i / 12
             pts.append((sx1 + W * 0.12 * math.sin(t * math.pi * 0.75), H * 0.13 + H * 0.16 * t))
         d.polygon(pts, fill=dyel, outline=o)
+        # 旗の付け根に大きなリボン
+        rbx, rby, rw, rh = sx1 - W * 0.01, H * 0.10, W * 0.11, W * 0.075
+        pinkr, dpinkr = (255, 110, 170), (225, 60, 130)
+        d.polygon([(rbx, rby), (rbx - rw, rby - rh), (rbx - rw * 0.9, rby + rh)], fill=pinkr, outline=o, width=ow)
+        d.polygon([(rbx, rby), (rbx + rw, rby - rh), (rbx + rw * 0.9, rby + rh)], fill=pinkr, outline=o, width=ow)
+        d.polygon([(rbx - rw * 0.15, rby), (rbx - rw * 0.45, rby + rh * 1.9), (rbx - rw * 0.05, rby + rh * 1.6)],
+                  fill=dpinkr, outline=o)
+        d.polygon([(rbx + rw * 0.15, rby), (rbx + rw * 0.45, rby + rh * 1.9), (rbx + rw * 0.05, rby + rh * 1.6)],
+                  fill=dpinkr, outline=o)
+        d.ellipse((rbx - rh * 0.45, rby - rh * 0.45, rbx + rh * 0.45, rby + rh * 0.45), fill=dpinkr, outline=o, width=ow)
         d.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=yel, outline=o, width=ow)
         d.arc((cx - rx * 0.8, cy - ry * 0.8, cx + rx * 0.8, cy + ry * 0.8), 200, 250, fill=(255, 245, 200),
               width=int(ow * 1.6))
-        _face(d, cx, cy - ry * 0.15, W * 0.085, blink, mouth, ow, face)
+        _face(d, cx, cy - ry * 0.15, W * 0.085, blink, mouth, ow, face, "onpu")
+        # まわりに小さなキラキラ
+        for kx, ky, kr in ((-0.95, -0.95, 0.07), (0.95, -1.25, 0.05), (-1.05, 0.15, 0.04)):
+            _star(d, cx + rx * kx, cy + ry * ky, W * kr, (255, 255, 255))
 
     return img.resize((S, int(S * 1.3)), Image.LANCZOS)
 
@@ -497,7 +616,7 @@ LIGHT_CYCLE = 3.2  # 秒
 
 
 def make_backgrounds(w, h, L, meta):
-    u = w / 1080
+    u = min(w, h) / 1080
     base = vgrad(w, h, COL["bg_top"], COL["bg_bottom"]).convert("RGBA")
     d = ImageDraw.Draw(base)
     feet = h * L["feet"]
@@ -530,8 +649,8 @@ def make_backgrounds(w, h, L, meta):
 
     # キャラクターの影と名札
     S = int(w * L["char"])
-    for c in CHARS:
-        cx = c["x"] * w
+    for ci, c in enumerate(CHARS):
+        cx = L["cx"][ci] * w
         d.ellipse((cx - S * 0.36, feet - S * 0.06, cx + S * 0.36, feet + S * 0.06), fill=(8, 3, 20))
         tag = pill(c["name"], 26 * u * L["ts"], c["color"], outline=(255, 255, 255))
         base.alpha_composite(tag, (int(cx - tag.width / 2), int(feet + S * 0.10)))
@@ -591,9 +710,14 @@ def make_starburst(D, c1, c2, n=16, alpha=150) -> list[Image.Image]:
 
 class Bubble:
     def __init__(self, w, h, L):
-        self.w, self.h, self.L = w, h, L
-        self.u = w / 1080 * L["ts"]
+        self.fw, self.h, self.L = w, h, L
+        self.w = int(w * L["bcw"])                 # 吹き出し列の幅
+        self.left = w * L["bx0"]
+        self.u = self.w / 1080 * L["bts"]
         self.cache = {}
+
+    def x(self, img) -> float:
+        return self.left + (self.w - img.width) / 2
 
     def layout(self, text):
         u = self.u
@@ -624,7 +748,7 @@ class Bubble:
         bd = ImageDraw.Draw(big)
         top = tag_h // 2
         ow = int(6 * u * S)
-        sx = clamp(CHARS[ci]["x"] * w - (w - bw) / 2, 70 * u, bw - 70 * u)
+        sx = clamp(self.L["cx"][ci] * self.fw - (self.left + (w - bw) / 2), 70 * u, bw - 70 * u)
         tri = [((sx - 30 * u) * S, (top + body_h - 4) * S), ((sx + 30 * u) * S, (top + body_h - 4) * S),
                (sx * S, (H - 2) * S)]
         bd.polygon(tri, fill=col + (255,))
@@ -728,9 +852,9 @@ def quick_line(item) -> str:
 def reaction_line(item, n_sources) -> str:
     if item.get("tieup"):
         t = clean(item["tieup"])
-        return (t[:18] + "…" if len(t) > 19 else t) + "としても話題！"
+        return (t[:18] + "…" if len(t) > 19 else t) + "でも話題なの〜っ！"
     if item.get("ranks") and n_sources:
-        return f"{len(item['ranks'])}つのチャートにランクイン！"
+        return f"{len(item['ranks'])}つのチャートに入ってるの〜っ！"
     return quick_line(item)
 
 # ============================================================
@@ -837,15 +961,16 @@ class Scene:
         self.sfx, self.light_speed, self.confetti, self.post = list(sfx), light_speed, confetti, post
 
 
-def build_scenes(items, meta, w, h, L):
-    u = w / 1080 * L["ts"]
+def build_scenes(items, meta, w, h, L, kind="reel"):
+    X0, CW = w * L["x0"], w * L["cw"]       # 順位・カード・大きな文字を置く列
+    u = CW / 1080 * L["ts"]
     n = len(items)
     ns = meta.get("n_sources") or 0
     num_bottom = h * L["num_bottom"]
     card_top = h * L["card_top"]
     card_max = h * L["card_max"]
-    zone_mid = (h * L["header"] + 120 * u + h * L["bubble_top"]) / 2
-    burst = make_starburst(int(w * 1.3), (255, 210, 80), (255, 80, 160))
+    zone_mid = h * L["zone"] if "zone" in L else (h * L["header"] + 120 * u + h * L["bubble_top"]) / 2
+    burst = make_starburst(int(CW * 1.3), (255, 210, 80), (255, 80, 160))
     scenes = []
 
     def fit_card(card):
@@ -858,8 +983,8 @@ def build_scenes(items, meta, w, h, L):
         tops = {None: ((255, 255, 255), (160, 225, 255)), "gold": ((255, 246, 170), (240, 160, 20)),
                 "silver": ((255, 255, 255), (165, 178, 200)), "bronze": ((255, 210, 170), (200, 115, 55))}
         t, b = tops[medal]
-        num = deco_text(str(i + 1), L["num"] * w / 1080 * (1.12 if medal else 1), t, b)
-        unit = deco_text("位", L["num"] * w / 1080 * 0.36, t, b)
+        num = deco_text(str(i + 1), L["num"] * CW / 1080 * (1.12 if medal else 1), t, b)
+        unit = deco_text("位", L["num"] * CW / 1080 * 0.36, t, b)
         img = Image.new("RGBA", (num.width + unit.width + int(10 * u), num.height), (0, 0, 0, 0))
         img.alpha_composite(num, (0, 0))
         img.alpha_composite(unit, (num.width + int(6 * u), num.height - unit.height - int(8 * u)))
@@ -878,9 +1003,9 @@ def build_scenes(items, meta, w, h, L):
 
     def rank_board(i, item, medal=None, card_border=None, big=False, t_card=0.12):
         nspr = num_sprite(i, medal)
-        card = fit_card(make_card(item, w, u, ns, big=big, border=card_border))
+        card = fit_card(make_card(item, CW, u, ns, big=big, border=card_border))
         bspr = badge(item)
-        nx = 46 * u
+        nx = X0 + 46 * u
         ny = num_bottom - nspr.height
 
         def draw(frame, t):
@@ -891,10 +1016,10 @@ def build_scenes(items, meta, w, h, L):
             paste(frame, nspr, nx, ny, alpha=ease_out(t / 0.12), scale=sc)
             if bspr is not None and t > 0.30:
                 bs = ease_back((t - 0.30) / 0.25)
-                paste(frame, bspr, w - bspr.width - 46 * u, ny + nspr.height * 0.42, scale=max(bs, 0.05))
+                paste(frame, bspr, X0 + CW - bspr.width - 46 * u, ny + nspr.height * 0.42, scale=max(bs, 0.05))
             if t > t_card:
                 e = ease_out((t - t_card) / 0.30)
-                paste(frame, card, (w - card.width) / 2 + (1 - e) * w, card_top)
+                paste(frame, card, X0 + (CW - card.width) / 2 + (1 - e) * w, card_top)
         return draw
 
     def all_cheer_until(t_end, after="idle"):
@@ -906,20 +1031,20 @@ def build_scenes(items, meta, w, h, L):
     logo_c = deco_text(f"TOP{n}", 130 * u, (160, 235, 255), (60, 160, 255), shadow=COL["pink"])
 
     def draw_open(frame, t):
-        paste(frame, burst[int(t * 10) % len(burst)], (w - burst[0].width) / 2, zone_mid - burst[0].height / 2,
+        paste(frame, burst[int(t * 10) % len(burst)], X0 + (CW - burst[0].width) / 2, zone_mid - burst[0].height / 2,
               alpha=0.7 * ease_out((t - 0.2) / 0.5))
         y = zone_mid - (logo_a.height + logo_b.height + logo_c.height) / 2
         for spr, st in ((logo_a, 0.20), (logo_b, 0.45), (logo_c, 0.70)):
             if t > st:
                 sc = lerp(2.0, 1.0, ease_out((t - st) / 0.22))
-                paste(frame, spr, (w - spr.width) / 2, y, alpha=ease_out((t - st) / 0.1), scale=sc)
+                paste(frame, spr, X0 + (CW - spr.width) / 2, y, alpha=ease_out((t - st) / 0.1), scale=sc)
             y += spr.height + 6 * u
 
     scenes.append(Scene(
         T_OPEN, draw_open, mode=lambda t: "enter" if t < 1.2 else "idle",
-        lines=[(1.1, 2.5, MIC, "さあ始まりました！"),
-               (2.5, 4.3, RECO, f"{ns}つのチャートを集計した最新の邦楽TOP{n}！" if ns else f"最新の邦楽TOP{n}！"),
-               (4.3, T_OPEN, ONPU, "1位はだれだ〜！？")],
+        lines=[(1.1, 2.5, MIC, f"さあ始まったぜ！最新の邦楽TOP{n}！"),
+               (2.5, 4.3, RECO, f"{ns}つのチャートを集計済みだにゃ" if ns else "データはばっちりだにゃ"),
+               (4.3, T_OPEN, ONPU, "1位はだれかな〜っ！？")],
         sfx=[("whoosh", 0.0), ("pop", 0.20), ("pop", 0.45), ("pop", 0.70), ("chime", 1.0)]))
 
     # ---- 10位〜4位 ----
@@ -935,14 +1060,14 @@ def build_scenes(items, meta, w, h, L):
         sub = deco_text("いよいよ発表！", 70 * u, (255, 255, 255), (255, 190, 225))
 
         def draw_top3(frame, t):
-            paste(frame, burst[int(t * 14) % len(burst)], (w - burst[0].width) / 2, zone_mid - burst[0].height / 2)
+            paste(frame, burst[int(t * 14) % len(burst)], X0 + (CW - burst[0].width) / 2, zone_mid - burst[0].height / 2)
             sc = lerp(2.2, 1.0, ease_back(t / 0.35))
-            paste(frame, top3, (w - top3.width) / 2, zone_mid - top3.height * 0.75, scale=sc)
+            paste(frame, top3, X0 + (CW - top3.width) / 2, zone_mid - top3.height * 0.75, scale=sc)
             if t > 0.5:
-                paste(frame, sub, (w - sub.width) / 2, zone_mid + top3.height * 0.35, alpha=ease_out((t - 0.5) / 0.2))
+                paste(frame, sub, X0 + (CW - sub.width) / 2, zone_mid + top3.height * 0.35, alpha=ease_out((t - 0.5) / 0.2))
         scenes.append(Scene(T_TOP3, draw_top3, mode=all_cheer_until(1.2),
                             faces=lambda t, ci: "gekiga" if ci == ONPU and t >= 1.3 else "normal",
-                            lines=[(0.3, 1.3, MIC, "いよいよTOP3の発表！"), (1.3, T_TOP3, ONPU, "ドキドキ…！")],
+                            lines=[(0.3, 1.3, MIC, "いよいよTOP3だぜ！"), (1.3, T_TOP3, ONPU, "ドキドキ…っ！")],
                             sfx=[("chime", 0.05), ("whoosh", 0.0)]))
 
     # ---- 3位・2位 ----
@@ -953,7 +1078,7 @@ def build_scenes(items, meta, w, h, L):
         hit = clean(it.get("hitokoto")) or quick_line(it)
         scenes.append(Scene(
             T_PODIUM, rank_board(i, it, medal, border, big=True, t_card=0.5),
-            lines=[(0.25, 1.4, MIC, f"第{i + 1}位！"), (1.4, 5.3, RECO, hit),
+            lines=[(0.25, 1.4, MIC, f"第{i + 1}位はこれだぜ！"), (1.4, 5.3, RECO, hit),
                    (5.3, T_PODIUM, ONPU, reaction_line(it, ns))],
             sfx=[("whoosh", 0.0), ("pop", 0.03), ("chime", 0.5)]))
 
@@ -962,8 +1087,9 @@ def build_scenes(items, meta, w, h, L):
         drum = deco_text("第1位は…", 150 * u, (255, 246, 170), (240, 150, 20))
         # 劇画顔のアップ(コマ割り風カットイン)
         cut_y = zone_mid + drum.height * 0.15
-        pw = int(w * 0.29)
-        ph = int(min(h * 0.135, h * L["bubble_top"] - cut_y - 40 * u))  # 吹き出しに重ならない高さ
+        pw = int(CW * 0.29)
+        ph = int(min(h * L.get("cut_h", 0.135),
+                     h * L.get("cut_bottom", L["bubble_top"]) - cut_y - 40 * u))  # 吹き出しに重ならない高さ
         face_box = {"mic": (0.50, 0.25, 0.66), "reco": (0.50, 0.36, 0.52), "onpu": (0.46, 0.62, 0.72)}
         panels = []
         for c in CHARS:
@@ -986,7 +1112,7 @@ def build_scenes(items, meta, w, h, L):
             # 劇画風の集中線(2フレームごとにランダムに描き直してチラつかせる)
             r = random.Random(int(t * FPS) // 2)
             d = ImageDraw.Draw(frame)
-            cx, cy = w / 2, (zone_mid + h * L["feet"]) / 2
+            cx, cy = X0 + CW / 2, (zone_mid + h * L["feet"]) / 2
             R = math.hypot(w, h)
             for _ in range(70):
                 a = r.uniform(0, 2 * math.pi)
@@ -999,15 +1125,15 @@ def build_scenes(items, meta, w, h, L):
             sc = 1 + 0.05 * math.sin(t * 18)
             jx = math.sin(t * 47) * 4 * u
             lift = ease_out((t - 0.9) / 0.25) * drum.height * 0.55  # カットインの前に文字が上へ
-            paste(frame, drum, (w - drum.width) / 2 + jx, zone_mid - drum.height / 2 - lift, scale=sc)
+            paste(frame, drum, X0 + (CW - drum.width) / 2 + jx, zone_mid - drum.height / 2 - lift, scale=sc)
             for k, pan in enumerate(panels):
                 st = 1.0 + k * 0.22
                 if t < st:
                     continue
-                x = w * (0.035 + k * 0.322) + math.sin(t * 40 + k) * 3 * u
+                x = X0 + CW * (0.035 + k * 0.322) + math.sin(t * 40 + k) * 3 * u
                 paste(frame, pan, x, cut_y, scale=lerp(1.6, 1.0, ease_out((t - st) / 0.15)))
         scenes.append(Scene(T_DRUM, draw_drum, mode=lambda t: "shake", faces=lambda t, ci: "gekiga",
-                            lines=[(0.2, T_DRUM, ONPU, "ドゥルルルルル…！")], light_speed=4.0,
+                            lines=[(0.2, T_DRUM, ONPU, "ドゥルルルル…っ！")], light_speed=4.0,
                             sfx=[("drumroll", 0.05), ("pop", 1.0), ("pop", 1.22), ("pop", 1.44)]))
 
         it = items[0]
@@ -1021,33 +1147,45 @@ def build_scenes(items, meta, w, h, L):
             mode=all_cheer_until(2.6, "idle"), confetti=True, post=flash,
             # 1位発表でみんなデレ顔 → オンプは「おめでとう」でもう一度デレる
             faces=lambda t, ci: "dere" if t < 1.6 or (ci == ONPU and t >= 7.0) else "normal",
-            lines=[(0.5, 3.2, MIC, f"第1位は{clean(it.get('artist'))}！"), (3.2, 7.0, RECO, hit),
-                   (7.0, T_FIRST, ONPU, "おめでとう〜！！")],
+            lines=[(0.5, 3.2, MIC, f"第1位は{clean(it.get('artist'))}だぜーっ！！"), (3.2, 7.0, RECO, hit),
+                   (7.0, T_FIRST, ONPU, "おめでとう〜っ！！")],
             sfx=[("crash", 0.0), ("fanfare", 0.05)]))
 
     # ---- エンディング ----
-    end1 = deco_text("フォローして", 92 * u, (255, 255, 255), (255, 190, 225))
-    end2 = deco_text("次回もチェック！", 92 * u, COL["gold"], (255, 130, 40), shadow=COL["cyan"])
-    end3 = pill("全曲のMVはプロフィールから", 38 * u, COL["dark"], outline=COL["cyan"])
+    has_pl = meta.get("has_playlist", True)
+    if kind == "youtube":
+        end1 = deco_text("チャンネル登録", 92 * u, (255, 255, 255), (255, 190, 225))
+        end2 = deco_text("よろしくね！", 92 * u, COL["gold"], (255, 130, 40), shadow=COL["cyan"])
+        end3 = pill(f"1位→{n}位の連続再生は概要欄から" if has_pl else "各曲の公式MVは概要欄から",
+                    38 * u, COL["dark"], outline=COL["cyan"])
+        end_lines = [(0.2, 1.9, MIC, f"以上、最新の邦楽TOP{n}だったぜ！"),
+                     (1.9, 3.6, RECO, "チャンネル登録、待ってるにゃ"),
+                     (3.6, T_END, ONPU, "また次回〜っ！")]
+    else:
+        end1 = deco_text("続きは", 92 * u, (255, 255, 255), (255, 190, 225))
+        end2 = deco_text("YouTubeで！", 92 * u, COL["gold"], (255, 130, 40), shadow=COL["cyan"])
+        end3 = pill(f"1位→{n}位の連続再生はプロフィールから" if has_pl else "YouTubeチャンネルはプロフィールから",
+                    38 * u, COL["dark"], outline=COL["cyan"])
+        end_lines = [(0.2, 1.9, MIC, f"以上、最新の邦楽TOP{n}だったぜ！"),
+                     (1.9, 3.6, RECO, "続きはYouTubeチャンネルで待ってるにゃ"),
+                     (3.6, T_END, ONPU, "プロフィールから飛んでね〜っ！")]
     credit = clean(meta.get("credit"))
-    cf, clines = fit(credit, int(w * 0.84), 24 * u, 18 * u, 3) if credit else (None, [])
+    cf, clines = fit(credit, int(CW * 0.84), 24 * u, 18 * u, 3) if credit else (None, [])
 
     def draw_end(frame, t):
         y = zone_mid - (end1.height + end2.height + end3.height + 30 * u) / 2
         for spr, st in ((end1, 0.1), (end2, 0.3), (end3, 0.6)):
             if t > st:
-                paste(frame, spr, (w - spr.width) / 2, y, scale=lerp(1.6, 1, ease_out((t - st) / 0.2)),
+                paste(frame, spr, X0 + (CW - spr.width) / 2, y, scale=lerp(1.6, 1, ease_out((t - st) / 0.2)),
                       alpha=ease_out((t - st) / 0.1))
             y += spr.height + 15 * u
         if clines and t > 0.8:
             d = ImageDraw.Draw(frame)
-            yy = h * L["bubble_top"] - len(clines) * cf.size * 1.35 - 20 * u
+            yy = h * L.get("credit_bottom", L["bubble_top"]) - len(clines) * cf.size * 1.35 - 20 * u
             for ln in clines:
-                d.text((w / 2, yy), ln, font=cf, fill=COL["sub"], anchor="ma")
+                d.text((X0 + CW / 2, yy), ln, font=cf, fill=COL["sub"], anchor="ma")
                 yy += cf.size * 1.35
-    scenes.append(Scene(T_END, draw_end, mode=lambda t: "wave",
-                        lines=[(0.2, 2.3, MIC, f"以上、最新の邦楽TOP{n}でした！"), (2.3, T_END, ONPU, "またね〜！")],
-                        sfx=[("chime", 0.15)]))
+    scenes.append(Scene(T_END, draw_end, mode=lambda t: "wave", lines=end_lines, sfx=[("chime", 0.15)]))
     return scenes
 
 # ============================================================
@@ -1059,6 +1197,7 @@ class Cast:
         self.w, self.h = w, h
         self.S = int(w * L["char"])
         self.feet = h * L["feet"]
+        self.xs = L["cx"]
         self.cache = {}
 
     def sprite(self, ci, mouth, blink, arms, face="normal"):
@@ -1093,7 +1232,7 @@ class Cast:
                 dy -= math.sin(line_t / 0.18 * math.pi) * self.S * 0.08
                 arms = "up" if mode != "shake" else arms
             spr = self.sprite(ci, mouth, blink, arms, face)
-            paste(frame, spr, c["x"] * self.w - spr.width / 2 + dx, self.feet - spr.height + dy + self.S * 0.03)
+            paste(frame, spr, self.xs[ci] * self.w - spr.width / 2 + dx, self.feet - spr.height + dy + self.S * 0.03)
 
 
 def make_confetti(w, h, n=170, seed=3):
@@ -1147,7 +1286,7 @@ def render(items, meta, out_path: Path, size, kind, sfx_on=True):
         sys.exit("ffmpeg が見つかりません")
     print(f"[info] {kind}: 背景・キャラクターを準備中...")
     bgs = make_backgrounds(w, h, L, meta)
-    scenes = build_scenes(items, meta, w, h, L)
+    scenes = build_scenes(items, meta, w, h, L, kind)
     cast = Cast(w, h, L)
     bubble = Bubble(w, h, L)
     confetti = make_confetti(w, h)
@@ -1193,7 +1332,7 @@ def render(items, meta, out_path: Path, size, kind, sfx_on=True):
                     nvis = int(line_t * TYPE_CPS) + 1
                     b = bubble.render(ln[2], min(nvis, len(ln[2])), ln[1])
                     pop = ease_back(line_t / 0.18) if line_t < 0.18 else 1.0
-                    paste(frame, b, (w - b.width) / 2, h * L["bubble_top"], scale=max(0.6 + 0.4 * pop, 0.1))
+                    paste(frame, b, bubble.x(b), h * L["bubble_top"], scale=max(0.6 + 0.4 * pop, 0.1))
                 if sc.post:
                     frame = sc.post(frame, t)
                 if si > 0 and t < WIPE:
@@ -1209,6 +1348,71 @@ def render(items, meta, out_path: Path, size, kind, sfx_on=True):
     return out_path
 
 
+def chapters(items) -> list[tuple[int, str]]:
+    """YouTube概要欄のチャプター(秒, 見出し)。build_scenes と同じ尺から計算する。
+    YouTubeの条件(0:00から始まる・3つ以上・各10秒以上)を満たさない場合は空リスト"""
+    n = len(items)
+    if n < 4:
+        return []
+    t_quick = T_OPEN
+    t_top3 = t_quick + (n - 3) * T_QUICK
+    t_first = t_top3 + T_TOP3 + 2 * T_PODIUM
+    total = t_first + T_DRUM + T_FIRST + T_END
+    first = items[0]
+    ch = [(0.0, f"オープニング・{n}位〜4位"), (t_top3, "TOP3発表(3位・2位)"),
+          (t_first, f"第1位 {clean(first.get('artist'))}「{clean(first.get('title'))}」")]
+    ends = [c[0] for c in ch[1:]] + [total]
+    if any(e - st < 10 for (st, _), e in zip(ch, ends)):
+        return []
+    return [(int(st), label) for st, label in ch]
+
+
+def make_thumbnail(items, meta, out_path: Path, size=(1280, 720)) -> Path:
+    """YouTube用サムネイル: 1位の曲名を大きく、右にキャラクター3人"""
+    w, h = size
+    u = h / 720
+    img = vgrad(w, h, COL["bg_top"], COL["bg_bottom"]).convert("RGBA")
+    burst = make_starburst(int(w * 1.6), (255, 210, 80), (255, 80, 160), alpha=170)[0]
+    img.alpha_composite(burst, (int(w * 0.30 - burst.width / 2), int(h * 0.55 - burst.height / 2)))
+    d = ImageDraw.Draw(img)
+    rnd = random.Random(5)
+    for _ in range(120):  # 背景のキラキラ
+        x, y = rnd.uniform(0, w), rnd.uniform(0, h)
+        _star(d, x, y, rnd.uniform(3, 9) * u, (255, 255, 255, rnd.randint(60, 160)))
+    n = len(items)
+    head = deco_text(f"最新 邦楽TOP{n}", 78 * u, (255, 255, 255), (255, 180, 220), shear=-0.15)
+    img.alpha_composite(head, (int(34 * u), int(26 * u)))
+    date_p = pill(meta.get("date_s", ""), 30 * u, COL["dark"], COL["text"], outline=COL["cyan"])
+    img.alpha_composite(date_p, (int(40 * u), int(30 * u + head.height)))
+    if items:
+        top = items[0]
+        one = deco_text("1位", 150 * u, (255, 246, 170), (240, 150, 20))
+        y = int(h * 0.36)
+        img.alpha_composite(one, (int(34 * u), y))
+        maxw = int(w * 0.60)
+        tf, tl = fit(clean(top.get("title")), maxw, 96 * u, 52 * u, 2)
+        y += one.height + int(4 * u)
+        for ln in tl:
+            spr = deco_text(ln, tf.size, (255, 255, 255), (200, 235, 255), shadow=COL["pink"])
+            img.alpha_composite(spr, (int(40 * u), y))
+            y += spr.height - int(6 * u)
+        af, al = fit(clean(top.get("artist")), maxw, 58 * u, 34 * u, 1)
+        if al:
+            ImageDraw.Draw(img).text((int(48 * u), y + int(8 * u)), al[0], font=af, fill=COL["gold"],
+                                     stroke_width=max(int(4 * u), 2), stroke_fill=COL["out"])
+    # キャラクター(盛り上がり顔)
+    S = int(h * 0.31)
+    poses = [("mic", True, "up", "normal"), ("reco", True, "up", "dere"), ("onpu", True, "up", "normal")]
+    xs = [0.645, 0.785, 0.900]
+    for k, ((cid, mouth, arms, face), xf) in enumerate(zip(poses, xs)):
+        spr = trim(draw_character(cid, S, mouth, False, arms, face))
+        yb = h * (0.98 if k != 1 else 0.90)
+        img.alpha_composite(spr, (int(w * xf - spr.width / 2), int(yb - spr.height)))
+    img.convert("RGB").save(out_path, quality=92)
+    print(f"[info] サムネイル出力: {out_path}")
+    return out_path
+
+
 def make_videos(out_dir: Path, only: str | None = None, sfx_on: bool = True) -> list[Path]:
     global FONT_PATH
     FONT_PATH = FONT_PATH or find_font()
@@ -1221,6 +1425,8 @@ def make_videos(out_dir: Path, only: str | None = None, sfx_on: bool = True) -> 
         if only and kind != only:
             continue
         outs.append(render(items, meta, out_dir / f"{kind}.mp4", size, kind, sfx_on))
+    if not only or only == "youtube":
+        outs.append(make_thumbnail(items, meta, out_dir / "thumbnail.jpg"))
     return outs
 
 
