@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       make_video:
-        description: "動画(reel.mp4 / feed.mp4)も生成する"
+        description: "動画も生成する(SNS用 reel/feed + YouTube用 youtube.mp4・サムネイル)"
+        type: boolean
+        default: true
+      update_playlist:
+        description: "YouTubeの固定プレイリストを今回の1位→10位に入れ替える"
         type: boolean
         default: true
       upload_drive:
@@ -28,13 +32,13 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # manual_charts/*.csv の更新日をgit履歴から判定するため
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -53,20 +57,26 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}     # Googleドライブ用
+          YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}   # YouTube(固定プレイリスト)用
+          # 秘密ではない設定は Variables(Settings → Secrets and variables → Actions → Variables)に登録
+          YOUTUBE_CHANNEL_URL: ${{ vars.YOUTUBE_CHANNEL_URL }}
+          YOUTUBE_PLAYLIST_ID: ${{ vars.YOUTUBE_PLAYLIST_ID }}
           OPT_DEMO: ${{ inputs.demo }}
           OPT_VIDEO: ${{ inputs.make_video }}
           OPT_DRIVE: ${{ inputs.upload_drive }}
+          OPT_PLAYLIST: ${{ inputs.update_playlist }}
         run: |
           ARGS=()
           [ "$OPT_DEMO" = "true" ]  && ARGS+=(--demo)
           [ "$OPT_VIDEO" = "true" ] && ARGS+=(--video)
           [ "$OPT_DRIVE" = "true" ] && ARGS+=(--upload-drive)
+          [ "$OPT_PLAYLIST" = "true" ] && ARGS+=(--update-playlist)
           python music_trend_watch.py "${ARGS[@]}"
 
       - name: 生成物をActionsにも保存(30日間ダウンロード可)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: outputs-${{ github.run_number }}
           path: outputs/
