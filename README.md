@@ -87,12 +87,25 @@ python make_video.py characters --characters --char-size 2000  # もっと大き
 
 ### YouTubeの権限を追加する(初回だけ・パソコンで作業)
 
-固定プレイリストの入れ替えには、Googleドライブに加えてYouTubeの権限が必要です。
+Googleの決まりで、ドライブとYouTubeの権限は1回のログインでまとめて許可できません。
+そのため、ログインを2回に分けて、トークンを2つ作ります。
 
 1. Google Cloud Console の同じプロジェクトで「YouTube Data API v3」を有効にする(MV検索用にすでに有効なら不要)
-2. パソコンで `python music_trend_watch.py --google-login` を実行し、ドライブとYouTubeの両方を許可する
-   (「このアプリは確認されていません」と出たら「詳細」→「(アプリ名)に移動」)
-3. できた `data/google_token.json` の中身で、Secrets の `GOOGLE_TOKEN_JSON` を上書きする
+2. パソコンで `python3 music_trend_watch.py --google-login` を実行する
+   - 1回目のブラウザ: Googleドライブのアカウントで許可 → `data/google_token.json`
+   - 2回目のブラウザ: ランキング用YouTubeチャンネルを選んで許可 → `data/youtube_token.json`
+   - 「このアプリは確認されていません」と出たら「詳細」→「(アプリ名)に移動」
+3. GitHubの Secrets に、それぞれの中身を登録する
+
+| Secret名 | 中身 | Macでのコピー方法 |
+|---|---|---|
+| `GOOGLE_TOKEN_JSON` | `data/google_token.json` | `pbcopy < data/google_token.json` |
+| `YOUTUBE_TOKEN_JSON` | `data/youtube_token.json` | `pbcopy < data/youtube_token.json` |
+
+片方だけ作り直すときは `--drive-login` または `--youtube-login` を使います。
+
+IntelチップのMacで `pip install` が「Failed building wheel for cryptography」で失敗する場合は、
+`python3 -m pip install --only-binary=cryptography -r requirements.txt` で入れてください。
 
 ## 1位→10位の連続再生リンク
 
