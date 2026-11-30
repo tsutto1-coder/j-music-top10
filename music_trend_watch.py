@@ -33,7 +33,7 @@ CM TREND WATCH と同じ「実行 → コピペ投稿文が出る」仕組みの
     python music_trend_watch.py --video            # 動画も生成(SNS用 reel/feed + YouTube用 youtube.mp4・サムネイル)
     python music_trend_watch.py --update-playlist  # YouTubeの固定プレイリストを今回の1位→10位に入れ替え
     python music_trend_watch.py --upload-drive     # Google Drive API で直接アップロード
-    python music_trend_watch.py --google-login     # (初回だけ)ドライブ+YouTube用のトークンを作る
+    python music_trend_watch.py --google-login     # (初回だけ)ドライブ用→YouTube用の順にログインしてトークンを2つ作る
     python music_trend_watch.py --demo          # APIキーなしで出力フォーマットを確認
 
   GitHub Actions での実行方法は README.md を参照(Actionsタブの「Run workflow」で手動実行)。
@@ -1130,53 +1130,77 @@ def copy_to_sync_dir(out_dir: Path, folder: str):
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]  # このアプリが作ったファイルだけ
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube"]   # 固定プレイリストの入れ替え用
-GOOGLE_SCOPES = DRIVE_SCOPES + YOUTUBE_SCOPES
-TOKEN_FILE = DATA_DIR / "google_token.json"
+# Googleの決まりで、ドライブとYouTubeの権限は1回のログインでまとめて要求できない。
+# そのためトークンを2つに分ける(YouTubeはチャンネル単位で許可するため、アカウントも別になりうる)
+TOKENS = {
+    "drive": {"scopes": DRIVE_SCOPES, "file": DATA_DIR / "google_token.json", "env": "GOOGLE_TOKEN_JSON",
+              "label": "Googleドライブ", "login": "--drive-login"},
+    "youtube": {"scopes": YOUTUBE_SCOPES, "file": DATA_DIR / "youtube_token.json", "env": "YOUTUBE_TOKEN_JSON",
+                "label": "YouTube", "login": "--youtube-login"},
+}
+TOKEN_FILE = TOKENS["drive"]["file"]
 
 
-def drive_login_local() -> None:
-    """パソコンで1回だけ実行: ブラウザでGoogleにログインし、トークンを作る。
-    表示されたJSONを GitHub の Secrets「GOOGLE_TOKEN_JSON」に登録すると Actions から保存できる"""
+def google_login_local(kinds: list[str]) -> None:
+    """パソコンで1回だけ実行: ブラウザでGoogleにログインし、トークンを作る(ドライブ用・YouTube用を順番に)"""
     from google_auth_oauthlib.flow import InstalledAppFlow
     cred_file = BASE_DIR / "credentials.json"
     if not cred_file.exists():
         sys.exit(f"{cred_file} がありません。Google Cloud ConsoleでOAuthクライアント(デスクトップアプリ)を"
                  "作成し、JSONを credentials.json という名前でこのスクリプトと同じ場所に置いてください")
-    print("ブラウザでGoogleにログインし、ドライブとYouTubeの権限を両方許可してください。")
-    print("(「このアプリは確認されていません」と出たら「詳細」→「(アプリ名)に移動」で進めます)")
-    creds = InstalledAppFlow.from_client_secrets_file(str(cred_file), GOOGLE_SCOPES).run_local_server(port=0)
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
-    print(f"[info] トークンを保存しました: {TOKEN_FILE}")
-    print("GitHub Actionsで使う場合は、このファイルの中身をまるごと Secrets の GOOGLE_TOKEN_JSON に登録してください。")
-    print("※このファイルはGitHubにコミットしないでください(.gitignore で除外済み)")
+    for n, kind in enumerate(kinds, start=1):
+        t = TOKENS[kind]
+        print()
+        print(f"===== ({n}/{len(kinds)}) {t['label']} のログイン =====")
+        if kind == "youtube":
+            print("ランキングを載せるYouTubeチャンネルのアカウントを選んでください。")
+            print("チャンネルを選ぶ画面が出たら、ランキング用のチャンネルを選びます。")
+        else:
+            print("ファイルを保存したいGoogleドライブのアカウントを選んでください。")
+        print("(「このアプリは確認されていません」と出たら「詳細」→「(アプリ名)に移動」で進めます)")
+        print("ブラウザが開かない場合は、下に出るURLを command キーを押しながらクリックしてください。")
+        creds = InstalledAppFlow.from_client_secrets_file(str(cred_file), t["scopes"]).run_local_server(port=0)
+        t["file"].parent.mkdir(parents=True, exist_ok=True)
+        t["file"].write_text(creds.to_json(), encoding="utf-8")
+        rel = t["file"].relative_to(BASE_DIR)
+        print(f"[info] トークンを保存しました: {rel}")
+        print(f"       → この中身を GitHub の Secrets「{t['env']}」に登録してください")
+        print(f"         (Macなら  pbcopy < {rel}  でコピーできます)")
+    print()
+    print("※トークンのファイルはGitHubにアップロードしないでください(.gitignore で除外済み)")
+
+
+def drive_login_local() -> None:  # 互換用
+    google_login_local(["drive"])
 
 
 def load_google_creds(scopes: list[str]):
-    """GOOGLE_TOKEN_JSON(GitHub)→ data/google_token.json(パソコン)の順にトークンを読む。失敗時は None"""
+    """必要な権限に合うトークンを、環境変数(GitHub)→ data/ のファイル(パソコン)の順に読む。失敗時は None"""
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-    env_token = os.environ.get("GOOGLE_TOKEN_JSON")
+    kind = "youtube" if set(scopes) <= set(YOUTUBE_SCOPES) else "drive"
+    t = TOKENS[kind]
+    env_token = os.environ.get(t["env"])
     try:
         if env_token:
             info = json.loads(env_token)
-        elif TOKEN_FILE.exists():
-            info = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        elif t["file"].exists():
+            info = json.loads(t["file"].read_text(encoding="utf-8"))
         else:
-            warn("Googleのトークンがありません。パソコンで python music_trend_watch.py --google-login を実行し、"
-                 "GitHubの場合は中身を Secrets の GOOGLE_TOKEN_JSON に登録してください")
+            warn(f"{t['label']}のトークンがありません。パソコンで python music_trend_watch.py {t['login']} を実行し、"
+                 f"GitHubの場合は中身を Secrets の {t['env']} に登録してください")
             return None
         granted = set(info.get("scopes") or [])
         if granted and not set(scopes) <= granted:
-            warn("今のトークンには必要な権限がありません(" + ", ".join(sorted(set(scopes) - granted)) + ")。"
-                 "--google-login をやり直し、GOOGLE_TOKEN_JSON を更新してください")
+            warn(f"{t['env']} のトークンには{t['label']}の権限がありません。"
+                 f"{t['login']} をやり直し、{t['env']} を更新してください")
             return None
         creds = Credentials.from_authorized_user_info(info, scopes)
         if not creds.valid:
             creds.refresh(Request())
         return creds
     except Exception as e:
-        warn(f"Googleのトークンを使えませんでした({e})。--google-login をやり直し、GOOGLE_TOKEN_JSON を更新してください")
+        warn(f"{t['label']}のトークンを使えませんでした({e})。{t['login']} をやり直し、{t['env']} を更新してください")
         return None
 
 
@@ -1351,11 +1375,14 @@ def main():
                     help="動画も生成(reel.mp4・feed.mp4・youtube.mp4・thumbnail.jpg)")
     ap.add_argument("--update-playlist", action="store_true",
                     help="YouTubeの固定プレイリストを、この回の1位→10位に入れ替える")
-    ap.add_argument("--google-login", "--drive-login", dest="google_login", action="store_true",
-                    help="(パソコンで1回だけ)Googleにログインして、ドライブとYouTube用のトークンを作る")
+    ap.add_argument("--google-login", action="store_true",
+                    help="(パソコンで1回だけ)ドライブ用→YouTube用の順にログインして、トークンを2つ作る")
+    ap.add_argument("--drive-login", action="store_true", help="ドライブ用のトークンだけ作り直す")
+    ap.add_argument("--youtube-login", action="store_true", help="YouTube用のトークンだけ作り直す")
     args = ap.parse_args()
-    if args.google_login:
-        drive_login_local()
+    if args.google_login or args.drive_login or args.youtube_login:
+        kinds = (["drive"] if args.drive_login else []) + (["youtube"] if args.youtube_login else [])
+        google_login_local(kinds or ["drive", "youtube"])
         return
 
     now = jst_now()
