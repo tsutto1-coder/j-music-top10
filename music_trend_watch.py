@@ -30,9 +30,10 @@ CM TREND WATCH と同じ「実行 → コピペ投稿文が出る」仕組みの
         GDRIVE_SYNC_DIR(パソコン版Googleドライブの同期フォルダ。例: G:/マイドライブ)
 
     python music_trend_watch.py                 # 通常実行
-    python music_trend_watch.py --video         # 動画(reel.mp4 / feed.mp4)も生成
-    python music_trend_watch.py --upload-drive  # Google Drive API で直接アップロード
-    python music_trend_watch.py --drive-login   # (初回だけ)Googleドライブ用トークンを作る
+    python music_trend_watch.py --video            # 動画も生成(SNS用 reel/feed + YouTube用 youtube.mp4・サムネイル)
+    python music_trend_watch.py --update-playlist  # YouTubeの固定プレイリストを今回の1位→10位に入れ替え
+    python music_trend_watch.py --upload-drive     # Google Drive API で直接アップロード
+    python music_trend_watch.py --google-login     # (初回だけ)ドライブ+YouTube用のトークンを作る
     python music_trend_watch.py --demo          # APIキーなしで出力フォーマットを確認
 
   GitHub Actions での実行方法は README.md を参照(Actionsタブの「Run workflow」で手動実行)。
@@ -55,6 +56,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -64,6 +66,14 @@ from pathlib import Path
 
 CONFIG = {
     "brand": "J-MUSIC TOP10",
+    # ── YouTube(SNSの終着点) ──
+    # チャンネルURLと固定プレイリストIDは環境変数(GitHubの Variables)で渡す:
+    #   YOUTUBE_CHANNEL_URL  例: https://www.youtube.com/@jmusictop10
+    #   YOUTUBE_PLAYLIST_ID  例: PLxxxxxxxx(--update-playlist の初回実行で自動作成もできる)
+    "youtube_playlist_title": "最新 邦楽TOP10【毎回更新】｜J-MUSIC TOP10",
+    "youtube_hashtags": "#邦楽ランキング #JPOP #新曲",
+    "youtube_tags": ["邦楽", "邦楽ランキング", "J-POP", "JPOP", "新曲", "ランキング", "音楽ランキング",
+                     "TOP10", "カウントダウン", "ヒットチャート", "J-MUSIC TOP10"],
     "tagline": "複数の公式チャートを独自集計した、最新の邦楽TOP10",
     "hashtags": "#邦楽 #邦楽ランキング #新曲 #JPOP #音楽好きと繋がりたい",
     "tiktok_hashtags": "#邦楽 #邦楽ランキング #今週の邦楽 #音楽好きと繋がりたい #おすすめ曲",
@@ -243,10 +253,32 @@ web_fetchツールで指定されたURLのページを取得し、掲載され�
  "entries": [{"rank": 1, "title": "曲名", "artist": "アーティスト名"}], "error": null}"""
 
 
+class ClaudeUnavailable(SystemExit):
+    """クレジット残高不足・APIキー不正など、再試行しても直らないエラー。
+    SystemExit を継承しているので、各所の except Exception では握りつぶされずに即終了する"""
+
+
 def claude_messages(payload: dict) -> dict:
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("ANTHROPIC_API_KEY が設定されていません")
+    try:
+        return _claude_post(payload)
+    except RuntimeError as e:
+        msg = str(e)
+        if "credit balance" in msg or "billing" in msg.lower():
+            raise ClaudeUnavailable(
+                "\n[停止] Anthropic APIのクレジット残高が不足しています。\n"
+                "platform.claude.com の Settings → Billing でクレジットを購入してから、もう一度実行してください。\n"
+                "(ClaudeアプリのPro/Maxプランとは別料金です。APIキーを作った組織にチャージしてください)") from None
+        if "HTTP 401" in msg or "authentication_error" in msg:
+            raise ClaudeUnavailable(
+                "\n[停止] Anthropic APIキーが無効です。GitHubの Secrets「ANTHROPIC_API_KEY」を確認してください。") from None
+        raise
+
+
+def _claude_post(payload: dict) -> dict:
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
     return http_post_json("https://api.anthropic.com/v1/messages", payload,
                           {"x-api-key": api_key, "anthropic-version": "2023-06-01"})
 
@@ -283,7 +315,15 @@ def fetch_apple_music(src: dict) -> dict:
     feed = http_get_json(src["url"]).get("feed", {})
     entries = [{"rank": i + 1, "title": r.get("name", ""), "artist": r.get("artistName", "")}
                for i, r in enumerate(feed.get("results", []))]
-    updated = (feed.get("updated") or "")[:10] or None
+    updated = None
+    raw = feed.get("updated") or ""
+    try:  # 例: "Fri, 20 Nov 2026 12:34:56 +0000" と ISO形式 の両方に対応
+        updated = parsedate_to_datetime(raw).astimezone(JST).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, IndexError):
+        try:
+            updated = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(JST).strftime("%Y-%m-%d")
+        except ValueError:
+            updated = None
     return {"period": f"{updated} 更新" if updated else None, "published_date": updated,
             "chart_name": feed.get("title"), "entries": entries}
 
@@ -637,8 +677,70 @@ def fmt_views(n) -> str:
 
 
 def playlist_url(top: list[dict]) -> str | None:
+    """1位→10位の順に連続再生するYouTubeのURL(アカウント不要の一時プレイリスト)。
+    公式MVが見つからなかった曲は飛ばす"""
     ids = [c["video_id"] for c in top if c.get("video_id")]
     return f"https://www.youtube.com/watch_videos?video_ids={','.join(ids)}" if len(ids) >= 2 else None
+
+
+LIVE = {"latest_playlist": None}  # 実行中に固定プレイリストを更新できたら、そのURLが入る
+
+
+def channel_url() -> str | None:
+    u = (os.environ.get("YOUTUBE_CHANNEL_URL") or "").strip()
+    return u or None
+
+
+def subscribe_url() -> str | None:
+    u = channel_url()
+    if not u:
+        return None
+    return u + ("&" if "?" in u else "?") + "sub_confirmation=1"
+
+
+def latest_playlist_url() -> str | None:
+    """毎回中身を入れ替える固定プレイリスト(URLが変わらない)"""
+    if LIVE["latest_playlist"]:
+        return LIVE["latest_playlist"]
+    pid = (os.environ.get("YOUTUBE_PLAYLIST_ID") or "").strip()
+    return f"https://www.youtube.com/playlist?list={pid}" if pid else None
+
+
+def endpoint_block(head: str = "📺") -> list[str]:
+    """SNS投稿の締め: YouTubeチャンネルへ誘導"""
+    ch = channel_url()
+    if not ch:
+        return []
+    out = [f"{head} 毎回のランキング動画はYouTubeチャンネルで!", ch]
+    if latest_playlist_url():
+        out += ["🎧 最新TOP10プレイリスト(毎回更新)", latest_playlist_url()]
+    return out
+
+
+def playlist_missing(top: list[dict]) -> list[int]:
+    """連続再生に入らなかった順位(公式MV未特定)"""
+    return [i + 1 for i, c in enumerate(top) if not c.get("video_id")]
+
+
+def playlist_title(top: list[dict]) -> str:
+    return f"1位→{len(top)}位 連続再生"
+
+
+def playlist_note(top: list[dict]) -> str:
+    miss = playlist_missing(top)
+    return f"(※{'・'.join(map(str, miss))}位は公式MVが見つからなかったため除いています)" if miss else ""
+
+
+def playlist_block(top: list[dict], head: str = "▶️") -> list[str]:
+    """投稿の最後に置く連続再生リンクの行"""
+    pl = playlist_url(top)
+    if not pl:
+        return []
+    out = [f"{head} {playlist_title(top)}はこちら", pl]
+    note = playlist_note(top)
+    if note:
+        out.append(note)
+    return out
 
 
 def rank_label(i: int) -> str:
@@ -689,6 +791,14 @@ def render_x(top, ctx) -> str:
         for i, c in enumerate(top[3:], start=4):
             lines += [f"{i}位 {name(c)} {move_tag(c)}", c["url"]]
         lines.append("\n(長い場合は2ツイートに分割してください)")
+    block = playlist_block(top, "🎧")
+    if block or endpoint_block():
+        lines += ["\n--- 最後のツイート(スレッドの締め) ---\n"]
+        if block:
+            lines += [f"今回の邦楽TOP{n}を1位から順番にまとめて聴くなら👇", *block[1:], ""]
+        if endpoint_block():
+            lines += [*endpoint_block(), ""]
+        lines.append("気に入った曲があればリポスト&いいねで教えてください🙌")
     return "\n".join(lines)
 
 
@@ -703,11 +813,37 @@ def render_threads(top, ctx) -> str:
         for i, c in enumerate(top[3:], start=4):
             lines.append(f"{i}位 {name(c)} {move_tag(c)} {c['url']}")
         lines.append("")
-    pl = playlist_url(top)
-    if pl:
-        lines += [f"🎧 MVをまとめて見る→ {pl}", ""]
+    block = playlist_block(top, "🎧")
+    if block:
+        lines += block + [""]
+    if endpoint_block():
+        lines += endpoint_block() + [""]
     lines.append(f"※{short_credit(ctx)}")
     return "\n".join(lines)
+
+
+def profile_link_section(top, platform: str) -> list[str]:
+    """Instagram/TikTok のプロフィールに置くリンク。
+    YouTubeチャンネルが設定されていれば「最初に1回だけ設定」、なければ毎回この回の連続再生URL"""
+    ch, pl = channel_url(), playlist_url(top)
+    where = ("プロフィール →「プロフィールを編集」→ リンクの「追加」" if platform == "tiktok"
+             else "プロフィールを編集 →「リンク」(ストーリーズのリンクスタンプにも使えます)")
+    if ch:
+        out = ["── プロフィールのリンク欄(最初に1回設定するだけ・毎回の差し替えは不要) ──",
+               f"{where} に、YouTubeチャンネルのURLを設定してください。", ch,
+               "チャンネルのホームに「" + CONFIG["youtube_playlist_title"] + "」プレイリストを",
+               "おすすめとして置いておけば、見に来た人がいつでも最新の1位→10位を連続再生できます。"]
+        if latest_playlist_url():
+            out += ["(プレイリスト: " + latest_playlist_url() + ")"]
+        return out
+    if not pl:
+        return []
+    out = ["── プロフィールのリンク欄に設定するURL(毎回この1本を差し替え) ──",
+           "※環境変数 YOUTUBE_CHANNEL_URL を設定すると、チャンネルURLの固定設定に切り替わります",
+           f"{where} に貼ってください。", pl]
+    if playlist_note(top):
+        out.append(playlist_note(top))
+    return out
 
 
 def render_instagram(top, ctx) -> str:
@@ -732,11 +868,22 @@ def render_instagram(top, ctx) -> str:
         out += [f"{i}位 {name(c)} {move_tag(c)}" for i, c in enumerate(top[3:], start=4)]
         out.append("")
         slide += 1
-    out += [f"── スライド{slide}(最終) ──", "MVはプロフィールのリンクから", "フォローして最新TOP10をチェック", "",
+    pl = playlist_url(top)
+    out += [f"── スライド{slide}(最終) ──",
+            "続きはYouTubeチャンネルで!" if channel_url() else
+            (f"{playlist_title(top)}はプロフィールのリンクから" if pl else "MVはプロフィールのリンクから"),
+            "フォローして最新TOP10をチェック", "",
             "── キャプション ──", f"最新 邦楽TOP{n}({d})", "3位からカウントダウンで発表!", ""]
     out += [f"{i + 1}位 {name(c)}" for i, c in enumerate(top)]
+    if channel_url():
+        out += ["", f"▶️ 1位→{n}位の連続再生&毎回のランキング動画は、プロフィールのリンク(YouTube)から"]
+    elif pl:
+        out += ["", f"▶️ {playlist_title(top)}はプロフィールのリンクから"]
     out += ["", f"※{short_credit(ctx)}", "",
             CONFIG["hashtags"] + " #今週の邦楽 #新曲紹介"]
+    sec = profile_link_section(top, "instagram")
+    if sec:
+        out += ["", "(Instagramはキャプション内のURLがタップできないため、リンクはプロフィールに置きます)", *sec]
     return "\n".join(out)
 
 
@@ -746,9 +893,9 @@ def render_tiktok(top, ctx) -> str:
     out = ["■ TikTok投稿用", "",
            "動画は reel.mp4(縦型 9:16 / 約55秒)をそのまま投稿してください。", "",
            "── 動画の構成 ──",
-           "・オープニング: マイクン・レコ・オンプが登場して番組スタート",
+           "・オープニング: マイクン・ニャコ・オンプが登場して番組スタート",
            *([f"・{n}位〜4位: テンポよく発表(キャラのひとことリアクション付き)"] if n > 3 else []),
-           "・「いよいよTOP3!」→ 3位・2位: レコがデータで解説",
+           "・「いよいよTOP3!」→ 3位・2位: ニャコがデータで解説",
            "・ドラムロール「第1位は…」→ 1位: 紙吹雪とファンファーレ",
            "・エンディング: フォローの呼びかけ", "",
            "── 音について ──",
@@ -759,8 +906,26 @@ def render_tiktok(top, ctx) -> str:
            "※ビジネスアカウントでは商用利用可の音源しか使えない場合があります。", "",
            "── キャプション ──",
            f"最新 邦楽TOP{n}({d})🎧 あなたの推し曲は何位?コメントで教えて!", ""]
+    # TikTokはキャプション・コメントのURLがタップできないので、各曲のURLは載せず曲名だけにする
     out += [f"{i + 1}位 {name(c)}" for i, c in enumerate(top)]
+    pl = playlist_url(top)
+    ch = channel_url()
+    if ch:
+        out += ["", f"🎧 1位から{n}位まで連続で聴けるのはプロフィールのYouTubeから!"]
+    elif pl:
+        out += ["", f"🎧 1位から{n}位まで連続で聴けるリンクはプロフィールに置いてます!"]
     out += ["", f"※{short_credit(ctx)}", "", CONFIG["tiktok_hashtags"]]
+    if ch or pl:
+        out += ["", "── 固定(ピン留め)コメント ──",
+                "投稿したら自分でこのコメントを書き、長押し→「固定」してください。",
+                "(コメント欄のURLもタップできないため、URLは書かずプロフィールへ誘導します)", "",
+                (f"📌 今回のTOP{n}を1位から全部聴くなら、プロフィールのYouTubeへ🎧" if ch else
+                 f"📌 今回のTOP{n}、1位から順番に全部聴ける連続再生リンクはプロフィールから🎧"),
+                "あなたの1位予想は当たった?👇", ""]
+        out += profile_link_section(top, "tiktok")
+        out += ["",
+                "※プロフィールにタップできるリンクを置けるのは、フォロワー1,000人以上の個人アカウントか、",
+                "　登録済みのビジネスアカウントです。ビジネスアカウントは使える楽曲が商用ライブラリに限られます。"]
     return "\n".join(out)
 
 
@@ -788,17 +953,138 @@ def render_note(top, ctx) -> str:
         for i, c in enumerate(top[3:], start=4):
             lines += [f"**{i}位 {name(c)}** {move_tag(c)} — {c.get('hitokoto', '')}",
                       f"　▶️ [公式MVを見る]({c['url']})", ""]
-    lines += ["---", ""]
     pl = playlist_url(top)
     if pl:
-        lines += [f"🎧 [今回のTOP{n}のMVを連続再生でまとめて見る]({pl})", ""]
-    lines += ["### 集計方法", "",
+        lines += [f"## 🎧 1位から{n}位まで連続で聴く", "",
+                  f"今回のTOP{n}の公式MVを、1位から順番に連続再生できます。", "",
+                  f"▶️ [{playlist_title(top)}(YouTube)]({pl})", ""]
+        if playlist_note(top):
+            lines += [playlist_note(top), ""]
+    if channel_url():
+        lines += ["## 📺 YouTubeチャンネル", "",
+                  "毎回のランキングは、キャラクターたちが盛り上げるカウントダウン動画でも公開しています。", "",
+                  f"▶️ [{CONFIG['brand']} のYouTubeチャンネル]({channel_url()})", ""]
+        if latest_playlist_url():
+            lines += [f"🎧 [最新TOP10プレイリスト(毎回更新)]({latest_playlist_url()})", ""]
+    lines += ["---", "", "### 集計方法", "",
               "以下のチャートの順位を、チャートごとの重みを付けてポイント化し合算しました。", ""]
     lines += [f"- {s['label']}({s.get('period') or '期間不明'})" for s in ctx["sources"]]
     lines += ["",
               "※各チャートの権利は各運営者に帰属します。本ランキングはそれらを参照した独自集計です。",
               "※本メディアは音源・映像・歌詞を掲載せず、公式チャンネルへのリンクのみ掲載しています。",
               "※一言分析はチャートデータとMVの公開情報に基づくAI分析であり、楽曲の試聴評価ではありません。"]
+    return "\n".join(lines)
+
+
+def fmt_ts(sec: int) -> str:
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def youtube_chapters(top) -> list[tuple[int, str]]:
+    try:
+        from make_video import chapters  # 動画と同じ尺から計算(Pillowが必要)
+        return chapters(top)
+    except Exception as e:
+        warn(f"チャプターを計算できませんでした: {e}")
+        return []
+
+
+def render_youtube(top, ctx) -> str:
+    """YouTube本編(youtube.mp4)とショート(reel.mp4)のアップロード用原稿"""
+    n, d = len(top), ctx["date_s"]
+    first = top[0]
+    title = f"【最新】邦楽ランキングTOP{n}|1位は{name(first)}({d})【{CONFIG['brand']}】"
+    if len(title) > 100:  # YouTubeのタイトル上限
+        title = f"【最新】邦楽ランキングTOP{n}|1位は{first['artist']}({d})"[:100]
+    this_pl, latest, ch, sub = playlist_url(top), latest_playlist_url(), channel_url(), subscribe_url()
+
+    desc = [f"{d} 版の最新邦楽ランキングTOP{n}!",
+            f"{short_credit(ctx)}し、マイクン・ニャコ・オンプの3人がカウントダウンで発表します。", ""]
+    if this_pl:
+        desc += [f"▶ この回の1位→{n}位を公式MVで連続再生", this_pl]
+        if playlist_note(top):
+            desc.append(playlist_note(top))
+        desc.append("")
+    if latest:
+        desc += ["🎧 最新TOP10プレイリスト(毎回更新)", latest, ""]
+    if sub:
+        desc += ["📺 チャンネル登録はこちら", sub, ""]
+    ch_list = youtube_chapters(top)
+    if ch_list:
+        desc += ["■ チャプター"] + [f"{fmt_ts(t)} {label}" for t, label in ch_list] + [""]
+    desc += [f"■ 今回のTOP{n}(公式MV)"]
+    for i, c in enumerate(top):
+        desc.append(f"{i + 1}位 {name(c)} {move_tag(c)}".rstrip())
+        if c.get("video_id"):
+            desc.append(c["url"])
+    desc += ["", "■ 集計方法",
+             "以下のチャートの順位を、チャートごとの重みを付けてポイント化し合算しました。"]
+    desc += [f"・{s_['label']}({s_.get('period') or '期間不明'})" for s_ in ctx["sources"]]
+    desc += ["",
+             "※各チャートの権利は各運営者に帰属します。本ランキングはそれらを参照した独自集計です。",
+             "※動画内で楽曲の音源・MV映像・歌詞は使用していません。各曲は公式MVでお楽しみください。",
+             "※キャラクターのコメントはチャートデータに基づくAI生成です。", "",
+             CONFIG["youtube_hashtags"]]
+
+    tags, total = [], 0
+    for t in CONFIG["youtube_tags"] + [c["artist"] for c in top if c.get("artist")] + \
+            [c["title"] for c in top[:3]]:
+        t = t.replace(",", " ").strip()
+        if t and t not in tags and total + len(t) + 1 <= 480:  # タグは合計500文字まで
+            tags.append(t)
+            total += len(t) + 1
+
+    pin = [f"🎧 この回の1位→{n}位をまとめて聴くならこちら👇"]
+    pin += [this_pl] if this_pl else []
+    pin += ["", "あなたの推し曲は何位でしたか?コメントで教えてください!"]
+
+    shorts_title = f"最新 邦楽TOP{n}、1位はまさかの…!? #shorts #邦楽ランキング"
+
+    out = ["■ YouTube 本編(youtube.mp4 / 16:9)", "",
+           "── タイトル ──", title, "",
+           "── 概要欄 ──", *desc, "",
+           "── タグ(カンマ区切りでそのまま貼れます) ──", ", ".join(tags), "",
+           "── サムネイル ──", "thumbnail.jpg(1280×720)を設定してください。", "",
+           "── 固定コメント(投稿後に自分で書き込み、「固定」) ──", *pin, "",
+           "── 終了画面(最後の5秒) ──",
+           "YouTube Studio の「終了画面」で「チャンネル登録」と「プレイリスト(最新TOP10)」を配置してください。",
+           "動画の最後5秒は「チャンネル登録よろしくね!」の画面になっています。", "",
+           "",
+           "■ YouTube ショート(reel.mp4 / 9:16・約1分)", "",
+           "── タイトル ──", shorts_title, "",
+           "── 説明 ──",
+           f"最新の邦楽TOP{n}をキャラクターたちがカウントダウン!",
+           "フル版と1位→10位の連続再生はチャンネルから🎧", "",
+           "※投稿画面の「関連動画」に本編を設定すると、ショートから本編へ飛べるリンクが付きます。", "",
+           "",
+           "■ アップロードの流れ",
+           "1. YouTube Studio で youtube.mp4 をアップロードし、タイトル・概要欄・タグを貼り付け、thumbnail.jpg を設定",
+           "   (カスタムサムネイルはチャンネルの電話番号確認が必要です)",
+           "2. 終了画面を設定して公開 → 固定コメントを書き込んで固定",
+           "3. reel.mp4 をショートとして投稿し、関連動画に本編を設定",
+           "4. X・Threads・Instagram・TikTok・note の投稿で、YouTubeへ誘導",
+           "",
+           "※動画には楽曲の音源を入れていません(効果音のみ)。YouTubeでBGMを付ける場合は、",
+           "　YouTube Studio のオーディオライブラリの曲を使ってください。市販の楽曲を付けると著作権の申し立て対象になります。"]
+    if latest:
+        out += ["※最新TOP10プレイリストは、--update-playlist 付きの実行で自動的に入れ替わります。"]
+    return "\n".join(out)
+
+
+def render_playlist(top, ctx) -> str:
+    """プロフィールのリンク欄などにそのまま貼れる、連続再生リンクと各曲のリンク"""
+    n, pl = len(top), playlist_url(top)
+    lines = [f"■ {CONFIG['brand']} {ctx['date_s']} 1位〜{n}位 リンク集", ""]
+    if pl:
+        lines += [f"▶️ {playlist_title(top)}(1位から順番に自動再生)", pl]
+        if playlist_note(top):
+            lines.append(playlist_note(top))
+    else:
+        lines.append("※公式MVが2曲以上見つからなかったため、連続再生リンクは作れませんでした")
+    lines += ["", "── 各曲 ──"]
+    lines += [f"{i + 1}位 {name(c)}\n{c['url']}" for i, c in enumerate(top)]
+    lines += ["", "使い方: Instagram・TikTokのプロフィールのリンク欄や、ストーリーズのリンクスタンプに貼ってください。",
+              "YouTubeで開くと、1位から順番に自動で次の曲へ進みます(アカウント不要の一時プレイリストです)。"]
     return "\n".join(lines)
 
 
@@ -818,10 +1104,15 @@ def render_digest(top, ctx) -> str:
         lines.append(f"　{c['url']}" + ("" if c.get("video_id") else "  ←MV未特定(検索リンク)"))
     pl = playlist_url(top)
     if pl:
-        lines += ["", f"▶️ MVを連続再生してチェック: {pl}"]
+        lines += ["", f"▶️ {playlist_title(top)}(投稿前に再生して順番を確認): {pl}"]
+        if playlist_note(top):
+            lines.append("　" + playlist_note(top))
     lines += ["", "各ファイルを確認してコピペ投稿してください:",
-              "x.txt / threads.txt / instagram.txt / tiktok.txt / note.md",
-              "動画: reel.mp4(縦型9:16)/ feed.mp4(4:5)※効果音のみ。BGMは各アプリの公式音源を重ねてください"]
+              "SNS: x.txt / threads.txt / instagram.txt / tiktok.txt / note.md / playlist.txt",
+              "YouTube: youtube.txt(タイトル・概要欄・タグ・固定コメント・ショート用)/ youtube.mp4 / thumbnail.jpg",
+              "SNS動画: reel.mp4(縦型9:16・YouTubeショート兼用)/ feed.mp4(4:5)※効果音のみ。BGMは各アプリの公式音源を重ねてください"]
+    if LIVE["latest_playlist"]:
+        lines += ["", f"🎧 固定プレイリストを更新しました: {LIVE['latest_playlist']}"]
     return "\n".join(lines)
 
 # ============================================================
@@ -838,6 +1129,8 @@ def copy_to_sync_dir(out_dir: Path, folder: str):
 
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]  # このアプリが作ったファイルだけ
+YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube"]   # 固定プレイリストの入れ替え用
+GOOGLE_SCOPES = DRIVE_SCOPES + YOUTUBE_SCOPES
 TOKEN_FILE = DATA_DIR / "google_token.json"
 
 
@@ -849,7 +1142,9 @@ def drive_login_local() -> None:
     if not cred_file.exists():
         sys.exit(f"{cred_file} がありません。Google Cloud ConsoleでOAuthクライアント(デスクトップアプリ)を"
                  "作成し、JSONを credentials.json という名前でこのスクリプトと同じ場所に置いてください")
-    creds = InstalledAppFlow.from_client_secrets_file(str(cred_file), DRIVE_SCOPES).run_local_server(port=0)
+    print("ブラウザでGoogleにログインし、ドライブとYouTubeの権限を両方許可してください。")
+    print("(「このアプリは確認されていません」と出たら「詳細」→「(アプリ名)に移動」で進めます)")
+    creds = InstalledAppFlow.from_client_secrets_file(str(cred_file), GOOGLE_SCOPES).run_local_server(port=0)
     TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
     print(f"[info] トークンを保存しました: {TOKEN_FILE}")
@@ -857,35 +1152,95 @@ def drive_login_local() -> None:
     print("※このファイルはGitHubにコミットしないでください(.gitignore で除外済み)")
 
 
+def load_google_creds(scopes: list[str]):
+    """GOOGLE_TOKEN_JSON(GitHub)→ data/google_token.json(パソコン)の順にトークンを読む。失敗時は None"""
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    env_token = os.environ.get("GOOGLE_TOKEN_JSON")
+    try:
+        if env_token:
+            info = json.loads(env_token)
+        elif TOKEN_FILE.exists():
+            info = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        else:
+            warn("Googleのトークンがありません。パソコンで python music_trend_watch.py --google-login を実行し、"
+                 "GitHubの場合は中身を Secrets の GOOGLE_TOKEN_JSON に登録してください")
+            return None
+        granted = set(info.get("scopes") or [])
+        if granted and not set(scopes) <= granted:
+            warn("今のトークンには必要な権限がありません(" + ", ".join(sorted(set(scopes) - granted)) + ")。"
+                 "--google-login をやり直し、GOOGLE_TOKEN_JSON を更新してください")
+            return None
+        creds = Credentials.from_authorized_user_info(info, scopes)
+        if not creds.valid:
+            creds.refresh(Request())
+        return creds
+    except Exception as e:
+        warn(f"Googleのトークンを使えませんでした({e})。--google-login をやり直し、GOOGLE_TOKEN_JSON を更新してください")
+        return None
+
+
+def update_youtube_playlist(top: list[dict], date_s: str) -> str | None:
+    """固定プレイリストの中身を、この回の1位→10位に入れ替える。URLは変わらない。
+    YOUTUBE_PLAYLIST_ID が未設定なら新しく作り、IDを表示する(GitHubの Variables に登録して使い回す)"""
+    ids = [c["video_id"] for c in top if c.get("video_id")]
+    if len(ids) < 2:
+        warn("公式MVが2曲未満のため、プレイリストは更新しませんでした")
+        return None
+    try:
+        from googleapiclient.discovery import build
+    except ImportError:
+        warn("YouTube APIのライブラリがありません: pip install -r requirements.txt")
+        return None
+    creds = load_google_creds(YOUTUBE_SCOPES)
+    if not creds:
+        return None
+    yt = build("youtube", "v3", credentials=creds)
+    title = CONFIG["youtube_playlist_title"]
+    desc = (f"{date_s} 更新。複数の公式チャートを独自集計した最新の邦楽TOP{len(top)}を、"
+            "1位から順番に公式MVで連続再生できます。毎回のランキング発表に合わせて中身を入れ替えています。")
+    pid = (os.environ.get("YOUTUBE_PLAYLIST_ID") or "").strip()
+    if not pid:
+        r = yt.playlists().insert(part="snippet,status", body={
+            "snippet": {"title": title, "description": desc, "defaultLanguage": "ja"},
+            "status": {"privacyStatus": "public"}}).execute()
+        pid = r["id"]
+        print(f"[info] 固定プレイリストを新しく作りました: {pid}")
+        print("       次回からも同じプレイリストを使うため、GitHubの Settings → Secrets and variables → "
+              f"Actions → Variables に YOUTUBE_PLAYLIST_ID = {pid} を登録してください")
+    else:
+        yt.playlists().update(part="snippet", body={
+            "id": pid, "snippet": {"title": title, "description": desc, "defaultLanguage": "ja"}}).execute()
+    # 中身を空にしてから、1位→10位の順に入れ直す
+    old, token = [], None
+    while True:
+        r = yt.playlistItems().list(part="id", playlistId=pid, maxResults=50, pageToken=token).execute()
+        old += [it["id"] for it in r.get("items", [])]
+        token = r.get("nextPageToken")
+        if not token:
+            break
+    for item_id in old:
+        yt.playlistItems().delete(id=item_id).execute()
+    for pos, vid in enumerate(ids):
+        yt.playlistItems().insert(part="snippet", body={"snippet": {
+            "playlistId": pid, "position": pos, "resourceId": {"kind": "youtube#video", "videoId": vid}}}).execute()
+    url = f"https://www.youtube.com/playlist?list={pid}"
+    print(f"[info] 固定プレイリストを1位→{len(top)}位({len(ids)}曲)に入れ替えました: {url}")
+    return url
+
+
 def upload_with_drive_api(out_dir: Path, folder: str):
     """Google Drive API で「マイドライブ/J-MUSIC TOP10/日付/」にアップロード(同名は上書き)。
     トークンは 環境変数 GOOGLE_TOKEN_JSON(GitHub Actions)→ data/google_token.json(パソコン)の順に探す"""
     try:
-        from google.auth.transport.requests import Request
-        from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
         from googleapiclient.http import MediaFileUpload
     except ImportError:
         warn("Drive APIのライブラリがありません: pip install -r requirements.txt")
         return
-    env_token = os.environ.get("GOOGLE_TOKEN_JSON")
-    if env_token:
-        creds = Credentials.from_authorized_user_info(json.loads(env_token), DRIVE_SCOPES)
-    elif TOKEN_FILE.exists():
-        creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), DRIVE_SCOPES)
-    else:
-        warn("Googleドライブのトークンがありません。パソコンで python music_trend_watch.py --drive-login を"
-             "実行し、GitHubの場合は GOOGLE_TOKEN_JSON に登録してください")
+    creds = load_google_creds(DRIVE_SCOPES)
+    if not creds:
         return
-    if not creds.valid:
-        if not creds.refresh_token:
-            warn("トークンが無効です。--drive-login をやり直してください")
-            return
-        try:
-            creds.refresh(Request())
-        except Exception as e:
-            warn(f"トークンの更新に失敗しました({e})。--drive-login をやり直し、GOOGLE_TOKEN_JSON を更新してください")
-            return
     svc = build("drive", "v3", credentials=creds)
 
     def find(name_: str, parent: str | None, folder_: bool):
@@ -905,7 +1260,8 @@ def upload_with_drive_api(out_dir: Path, folder: str):
             meta["parents"] = [parent]
         return svc.files().create(body=meta, fields="id").execute()["id"]
 
-    mimes = {".txt": "text/plain", ".md": "text/markdown", ".json": "application/json", ".mp4": "video/mp4"}
+    mimes = {".txt": "text/plain", ".md": "text/markdown", ".json": "application/json", ".mp4": "video/mp4",
+             ".jpg": "image/jpeg", ".png": "image/png"}
     root = ensure_folder(CONFIG["drive_folder_name"], None)
     day = ensure_folder(folder, root)
     for f in sorted(out_dir.rglob("*")):
@@ -991,11 +1347,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="APIキーなしで架空データを使い出力を確認")
     ap.add_argument("--upload-drive", action="store_true", help="Google Drive APIで直接アップロード")
-    ap.add_argument("--video", action="store_true", help="make_video.py で reel.mp4 / feed.mp4 も生成")
-    ap.add_argument("--drive-login", action="store_true",
-                    help="(パソコンで1回だけ)Googleにログインしてドライブ用トークンを作る")
+    ap.add_argument("--video", action="store_true",
+                    help="動画も生成(reel.mp4・feed.mp4・youtube.mp4・thumbnail.jpg)")
+    ap.add_argument("--update-playlist", action="store_true",
+                    help="YouTubeの固定プレイリストを、この回の1位→10位に入れ替える")
+    ap.add_argument("--google-login", "--drive-login", dest="google_login", action="store_true",
+                    help="(パソコンで1回だけ)Googleにログインして、ドライブとYouTube用のトークンを作る")
     args = ap.parse_args()
-    if args.drive_login:
+    if args.google_login:
         drive_login_local()
         return
 
@@ -1053,6 +1412,15 @@ def main():
         analyze_top(top, labels)
     attach_movement(top, rankings, today_s)
 
+    if args.update_playlist:
+        if args.demo:
+            print("[info] デモモードのため、YouTubeプレイリストは更新しません")
+        else:
+            try:
+                LIVE["latest_playlist"] = update_youtube_playlist(top, date_s)
+            except Exception as e:
+                warn(f"YouTubeプレイリストの更新に失敗しました(投稿文はこの回の連続再生リンクで作ります): {e}")
+
     ctx = {"date_s": date_s, "labels": labels, "n_sources": len(sources),
            "sources": sources, "excluded": excluded}
     files = {
@@ -1061,14 +1429,18 @@ def main():
         "instagram.txt": render_instagram(top, ctx),
         "tiktok.txt": render_tiktok(top, ctx),
         "note.md": render_note(top, ctx),
+        "youtube.txt": render_youtube(top, ctx),
         "digest.txt": render_digest(top, ctx),
+        "playlist.txt": render_playlist(top, ctx),
     }
     for fname, text in files.items():
         (out_dir / fname).write_text(text, encoding="utf-8")
     save_json(out_dir / "ranking.json",
               [{k: v for k, v in c.items() if k not in ("tk", "ak", "description")} for c in top])
     save_json(out_dir / "meta.json", {"date_s": date_s, "brand": CONFIG["brand"],
-                                      "n_sources": len(sources), "credit": f"※{short_credit(ctx)}"})
+                                      "n_sources": len(sources), "credit": f"※{short_credit(ctx)}",
+                                      "has_playlist": bool(playlist_url(top)),
+                                      "channel_url": channel_url()})
     print(f"[info] 出力: {out_dir}")
 
     if args.video:
